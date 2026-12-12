@@ -1729,35 +1729,70 @@ function heatCompute() {
   HEAT.cells = cells; return cells;
 }
 
-/* ---------- blob heat (magnetic strength painted where the camera points) ---------- */
-var BLOB = { pts: [], t: 0, cv: document.createElement('canvas'), lut: null };
+/* ---------- metal targets (only where the magnetic signal is real) ---------- */
+var BLOB = { list: [], t: 0, hits: 0, ori: null, n: 0 };
+/* gyro based view direction: not disturbed by nearby metal like the compass is */
+window.addEventListener('deviceorientation', function (ev) {
+  if (ev.alpha == null || ev.beta == null || ev.gamma == null) return;
+  var k = Math.PI / 180, a = ev.alpha * k, be = ev.beta * k, g = ev.gamma * k;
+  var x = -Math.cos(a) * Math.sin(g) - Math.sin(a) * Math.sin(be) * Math.cos(g);
+  var y = -Math.sin(a) * Math.sin(g) + Math.cos(a) * Math.sin(be) * Math.cos(g);
+  var z = -Math.cos(be) * Math.cos(g);
+  BLOB.ori = { b: Math.atan2(x, y) / k, e: -Math.asin(Math.max(-1, Math.min(1, z))) / k };
+});
 function blobText() { var b = $('#btnCamBlob'); if (!b) return; b.textContent = { fa: 'لکه‌ای', ar: 'بقع', tr: 'Leke', en: 'Blobs' }[S.settings.lang] || 'Blobs'; b.classList.toggle('on', S.settings.blob !== false); }
-function blobDraw(x, W, H, hd, look, tanH, tanV, ad, full) {
-  var now = performance.now(), rad = Math.PI / 180;
-  if (RT.mag.ok && now - BLOB.t > 150) { BLOB.t = now; BLOB.pts.push({ b: hd, e: look, v: ad }); if (BLOB.pts.length > 500) BLOB.pts.shift(); }
-  if (!BLOB.lut) {
-    var k = document.createElement('canvas'); k.width = 256; k.height = 1; var kx = k.getContext('2d'), gr = kx.createLinearGradient(0, 0, 256, 0);
-    [[0, '#1040ff'], [.3, '#17c8e8'], [.5, '#35e05a'], [.72, '#ffd21f'], [1, '#e8231f']].forEach(function (s) { gr.addColorStop(s[0], s[1]); });
-    kx.fillStyle = gr; kx.fillRect(0, 0, 256, 1); BLOB.lut = kx.getImageData(0, 0, 256, 1).data;
+function blobReset() { BLOB.list = []; BLOB.hits = 0; BLOB.n = 0; }
+function blobGate() { return 4 / (S.settings.sens || 1); }
+function blobAdd(dir, v) {
+  var best = null, bd = 18;
+  BLOB.list.forEach(function (o) { var d = Math.hypot(C.angDiff(o.b, dir.b) * Math.cos(dir.e * Math.PI / 180), o.e - dir.e); if (d < bd) { bd = d; best = o; } });
+  if (!best) {
+    best = { b: dir.b, e: dir.e, peak: v, w: 0, spread: 0, id: ++BLOB.n };
+    BLOB.list.push(best);
+    if (BLOB.list.length > 8) { BLOB.list.sort(function (p, q) { return q.peak - p.peak; }); BLOB.list.pop(); }
   }
-  var c = BLOB.cv, w = Math.ceil(W / 4), h = Math.ceil(H / 4);
-  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
-  var g = c.getContext('2d', { willReadFrequently: true });
-  g.globalCompositeOperation = 'source-over'; g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
-  g.globalCompositeOperation = 'lighten';
-  var r = Math.max(w, h) * 0.11;
-  BLOB.pts.forEach(function (p) {
-    var v = Math.min(1, p.v / full); if (v < 0.2) return;
-    var rel = C.angDiff(p.b, hd); if (Math.abs(rel) > 60 || Math.abs(p.e - look) > 60) return;
-    var px = w / 2 + (w / 2) * Math.tan(rel * rad) / tanH, py = h / 2 + (h / 2) * Math.tan((p.e - look) * rad) / tanV, n = Math.round(v * 255);
-    var gr = g.createRadialGradient(px, py, 0, px, py, r);
-    gr.addColorStop(0, 'rgb(' + n + ',' + n + ',' + n + ')'); gr.addColorStop(1, '#000');
-    g.fillStyle = gr; g.fillRect(px - r, py - r, 2 * r, 2 * r);
+  var w = v * v; best.w = Math.min(best.w + w, w * 12);
+  best.b += C.angDiff(dir.b, best.b) * w / best.w; best.e += (dir.e - best.e) * w / best.w;
+  best.peak = Math.max(best.peak, v); best.spread = Math.max(best.spread, bd < 18 ? bd : 0);
+}
+function blobDraw(x, W, H, hd, look, tanH, tanV, ad) {
+  var now = performance.now(), rad = Math.PI / 180, gate = blobGate(), dir = BLOB.ori || { b: hd, e: look };
+  if (RT.mag.ok && now - BLOB.t > 120) {
+    BLOB.t = now;
+    BLOB.hits = ad >= gate ? BLOB.hits + 1 : 0;
+    if (BLOB.hits >= 3) blobAdd(dir, ad);
+  }
+  var strongest = null, seen = false;
+  BLOB.list.slice().sort(function (p, q) { return p.peak - q.peak; }).forEach(function (o) {
+    if (!strongest || o.peak > strongest.peak) strongest = o;
+    var rel = C.angDiff(o.b, dir.b) * Math.cos(o.e * rad);
+    if (Math.abs(rel) > 45 || Math.abs(o.e - dir.e) > 55) return;
+    var px = W / 2 + (W / 2) * Math.tan(rel * rad) / tanH, py = H / 2 + (H / 2) * Math.tan((o.e - dir.e) * rad) / tanV;
+    if (px < 0 || px > W || py < 0 || py > H) return;
+    seen = true;
+    var k = o.peak / gate, lvl = k >= 4 ? 2 : k >= 2 ? 1 : 0;
+    var col = [['#fff36b', '#ffc400', 'ضعیف'], ['#ffd21f', '#ff6a00', 'متوسط'], ['#ff6a2b', '#e00016', 'قوی']][lvl];
+    var R = Math.min(W * 0.34, 24 + 70 * Math.min(1, (k - 1) / 5) + o.spread * 1.5);
+    var gr = x.createRadialGradient(px, py, 0, px, py, R);
+    gr.addColorStop(0, '#ffffff'); gr.addColorStop(0.18, col[0]); gr.addColorStop(0.6, col[1]); gr.addColorStop(0.82, '#19c23a'); gr.addColorStop(1, 'rgba(25,194,58,0)');
+    x.globalAlpha = 0.9; x.fillStyle = gr; x.beginPath(); x.arc(px, py, R, 0, 7); x.fill(); x.globalAlpha = 1;
+    x.lineWidth = 1.5; x.strokeStyle = 'rgba(0,0,0,.55)';
+    [0.35, 0.6, 0.82].forEach(function (f) { x.beginPath(); x.arc(px, py, R * f, 0, 7); x.stroke(); });
+    var pu = (now / 900) % 1;
+    x.lineWidth = 3; x.strokeStyle = col[1]; x.globalAlpha = 1 - pu; x.beginPath(); x.arc(px, py, R * (1 + pu * 0.35), 0, 7); x.stroke(); x.globalAlpha = 1;
+    var q = R + 8, c = 14; x.strokeStyle = '#fff'; x.lineWidth = 3; x.beginPath();
+    [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(function (s) { x.moveTo(px + s[0] * q, py + s[1] * (q - c)); x.lineTo(px + s[0] * q, py + s[1] * q); x.lineTo(px + s[0] * (q - c), py + s[1] * q); });
+    x.stroke();
+    var txt = 'هدف ' + o.id + ' · ' + col[2] + ' · ' + o.peak.toFixed(0) + ' µT';
+    x.textAlign = 'center'; x.font = '700 14px system-ui,sans-serif'; x.lineWidth = 4; x.strokeStyle = 'rgba(0,0,0,.85)';
+    x.strokeText(txt, px, py - q - 8); x.fillStyle = '#fff'; x.fillText(txt, px, py - q - 8);
   });
-  var im = g.getImageData(0, 0, w, h), d = im.data, L = BLOB.lut;
-  for (var i = 0; i < d.length; i += 4) { var q = d[i]; d[i] = L[q * 4]; d[i + 1] = L[q * 4 + 1]; d[i + 2] = L[q * 4 + 2]; d[i + 3] = q < 12 ? 0 : Math.min(200, q * 2); }
-  g.globalCompositeOperation = 'source-over'; g.putImageData(im, 0, 0);
-  x.drawImage(c, 0, 0, W, H);
+  /* nothing in view: arrow to the strongest target */
+  if (!seen && strongest) {
+    var side = C.angDiff(strongest.b, dir.b) < 0 ? -1 : 1, ax = W / 2 + side * (W / 2 - 34), ay = H * 0.46;
+    x.fillStyle = '#ff3b30'; x.strokeStyle = '#fff'; x.lineWidth = 2; x.beginPath();
+    x.moveTo(ax + side * 22, ay); x.lineTo(ax - side * 8, ay - 18); x.lineTo(ax - side * 8, ay + 18); x.closePath(); x.fill(); x.stroke();
+  }
 }
 
 /* ---------- camera radar (AR) ---------- */
@@ -1862,7 +1897,7 @@ function camLoop(ts) {
     var e = Math.atan2(1.4, d) / RAD2;
     return { x: W / 2 + (W / 2) * Math.tan(rel * RAD2) / tanH, y: H / 2 + (H / 2) * Math.tan((e - look) * RAD2) / tanV };
   }
-  if (S.settings.blob !== false) blobDraw(x, W, H, hd, look, tanH, tanV, ad, th.strong * 1.6);
+  if (S.settings.blob !== false) blobDraw(x, W, H, hd, look, tanH, tanV, ad);
   if (S.settings.heat && S.settings.blob === false) {
     /* ground mesh, world aligned every 1 m */
     x.lineWidth = 1; x.strokeStyle = 'rgba(70,240,185,.28)'; x.beginPath();
@@ -2777,8 +2812,8 @@ function init() {
   $('#mbPin').onclick = pinStart; $('#mbHeat').onclick = toggleHeat;
   $('#mapMsg').onclick = function () { $('#p-map').classList.remove('nomap'); MAP.loading = false; ensureMap(); };
   $('#btnCamStart').onclick = camStart; $('#btnCamStop').onclick = function () { camStop(); };
-  $('#btnCamBase').onclick = function () { if (RT.mag.ok) { RT.filt.base = RT.mag.total; RT.hist = []; BLOB.pts = []; } };
-  $('#btnCamBlob').onclick = function () { S.settings.blob = S.settings.blob === false; BLOB.pts = []; save(); blobText(); };
+  $('#btnCamBase').onclick = function () { if (RT.mag.ok) { RT.filt.base = RT.mag.total; RT.hist = []; blobReset(); } };
+  $('#btnCamBlob').onclick = function () { S.settings.blob = S.settings.blob === false; blobReset(); save(); blobText(); };
   $('#btnCamSound').onclick = function () { S.settings.sound = S.settings.sound === 'off' ? 'detect' : 'off'; audioInit(); save(); updateSoundBtn(); updateCamSound(); };
   document.addEventListener('visibilitychange', function () { if (document.hidden && CAM.on) camStop(); });
   $('#sheet').onclick = function (e) { if (e.target === this) closeSheet(); };
