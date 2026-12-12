@@ -339,6 +339,7 @@ textarea.io{width:100%;height:38dvh;border-radius:12px;border:1px solid var(--li
         <button class="btn pri" id="btnCamPin"></button>
         <button class="btn" id="btnCamHeat"></button>
         <button class="btn" id="btnCamBlob"></button>
+        <button class="btn" id="btnCamOrder"></button>
         <button class="btn" id="btnCamSound"></button>
         <button class="btn" id="btnCamBase"></button>
         <button class="btn danger" id="btnCamStop"></button>
@@ -1730,7 +1731,7 @@ function heatCompute() {
 }
 
 /* ---------- metal targets (only where the magnetic signal is real) ---------- */
-var BLOB = { tg: null, t: 0, hits: 0, ori: null, on: false, cv: document.createElement('canvas'), lut: null };
+var BLOB = { list: [], cur: null, act: null, since: 0, t: 0, hits: 0, ori: null, on: false, cv: document.createElement('canvas'), lut: null };
 /* gyro based view direction: not disturbed by nearby metal like the compass is */
 window.addEventListener('deviceorientation', function (ev) {
   if (ev.alpha == null || ev.beta == null || ev.gamma == null) return;
@@ -1740,22 +1741,34 @@ window.addEventListener('deviceorientation', function (ev) {
   var z = -Math.cos(be) * Math.cos(g);
   BLOB.ori = { b: Math.atan2(x, y) / k, e: -Math.asin(Math.max(-1, Math.min(1, z))) / k };
 });
-function blobText() { var b = $('#btnCamBlob'); if (!b) return; b.textContent = { fa: 'لکه‌ای', ar: 'بقع', tr: 'Leke', en: 'Blobs' }[S.settings.lang] || 'Blobs'; b.classList.toggle('on', S.settings.blob !== false); var v = $('#camVideo'); if (v) v.style.filter = S.settings.blob !== false ? 'grayscale(1) brightness(.72) contrast(1.1)' : ''; }
-function blobReset() { BLOB.tg = null; BLOB.hits = 0; BLOB.on = false; }
+function blobText() { var b = $('#btnCamBlob'); if (!b) return; b.textContent = { fa: 'لکه‌ای', ar: 'بقع', tr: 'Leke', en: 'Blobs' }[S.settings.lang] || 'Blobs'; b.classList.toggle('on', S.settings.blob !== false); var v = $('#camVideo'); if (v) v.style.filter = S.settings.blob !== false ? 'grayscale(1) brightness(.72) contrast(1.1)' : ''; var o = $('#btnCamOrder'); if (o) { o.textContent = S.settings.order === 'near' ? 'ترتیب: نزدیک‌ترین' : 'ترتیب: قوی‌ترین'; o.style.display = S.settings.blob !== false ? '' : 'none'; } }
+function blobReset() { BLOB.list = []; BLOB.cur = null; BLOB.act = null; BLOB.hits = 0; BLOB.on = false; }
 function blobGate() { return 6 / (S.settings.sens || 1); }
 function angDist(a, b) { return Math.hypot(C.angDiff(a.b, b.b) * Math.cos(b.e * Math.PI / 180), a.e - b.e); }
-/* one locked target: it only moves when a clearly stronger signal is measured */
+/* each separate pass over metal (signal rises, then falls) locks one target at its strongest point */
 function blobAdd(dir, v) {
-  var t = BLOB.tg;
-  if (!t || v > t.peak * 1.15) {
-    var keep = t && angDist(dir, t) < 16 ? t.pts : [];
-    t = BLOB.tg = { b: dir.b, e: dir.e, peak: v, pts: keep };
-    BLOB.on = false;
+  var t = BLOB.cur;
+  if (!t) {
+    BLOB.list.forEach(function (o) { if (!t && angDist(dir, o) < 15) t = o; });
+    if (!t) {
+      t = { b: dir.b, e: dir.e, peak: v, pts: [], done: false };
+      BLOB.list.push(t);
+      if (BLOB.list.length > 6) { BLOB.list.sort(function (p, q) { return q.peak - p.peak; }); BLOB.list.pop(); }
+    }
+    BLOB.cur = t;
   }
+  if (v > t.peak * 1.1) { t.b = dir.b; t.e = dir.e; t.peak = v; t.pts = t.pts.filter(function (p) { return angDist(p, t) < 16; }); }
   if (v >= t.peak * 0.45 && angDist(dir, t) < 16 && !t.pts.some(function (p) { return angDist(p, dir) < 2.5; })) {
     t.pts.push({ b: dir.b, e: dir.e, v: v });
-    if (t.pts.length > 40) t.pts.shift();
+    if (t.pts.length > 30) t.pts.shift();
   }
+}
+/* which target the arrow leads to */
+function blobPick(dir) {
+  var left = BLOB.list.filter(function (o) { return !o.done; });
+  if (!left.length) { BLOB.list.forEach(function (o) { o.done = false; }); left = BLOB.list.slice(); }
+  left.sort(S.settings.order === 'near' ? function (p, q) { return angDist(p, dir) - angDist(q, dir); } : function (p, q) { return q.peak - p.peak; });
+  return left[0] || null;
 }
 function blobLut() {
   if (BLOB.lut) return BLOB.lut;
@@ -1768,43 +1781,59 @@ function blobDraw(x, W, H, hd, look, tanH, tanV, ad) {
   if (RT.mag.ok && now - BLOB.t > 120) {
     BLOB.t = now;
     BLOB.hits = ad >= gate ? BLOB.hits + 1 : 0;
-    if (BLOB.hits >= 3) blobAdd(dir, ad);
+    if (BLOB.hits >= 4) blobAdd(dir, ad);
+    if (ad < gate * 0.6) BLOB.cur = null;
   }
   /* vertical strength scale */
   var top = H * 0.3, len = H * 0.3, lg = x.createLinearGradient(0, top + len, 0, top), L = blobLut();
   ['#0050ff', '#00e5ff', '#00ff4c', '#fff200', '#ff0000'].forEach(function (c, i) { lg.addColorStop(i / 4, c); });
   x.fillStyle = lg; x.fillRect(12, top, 10, len);
   x.fillStyle = '#fff'; x.fillRect(8, top + len - len * Math.min(1, ad / (gate * 5)) - 2, 18, 4);
-  var t = BLOB.tg; if (!t) return;
+  if (!BLOB.list.length) return;
   /* screen position: same projection for the cloud, the pin and the arrow */
   function pos(o) { return { x: cx + (W / 2) * Math.tan(clamp(C.angDiff(o.b, dir.b) * Math.cos(o.e * rad), -75, 75) * rad) / tanH, y: cy + (H / 2) * Math.tan(clamp(o.e - dir.e, -75, 75) * rad) / tanV }; }
-  var dx = C.angDiff(t.b, dir.b) * Math.cos(t.e * rad), dy = t.e - dir.e, dist = Math.hypot(dx, dy), at = pos(t);
-  if (dist < 50) {
+  if (!BLOB.act || BLOB.list.indexOf(BLOB.act) < 0) { BLOB.act = blobPick(dir); BLOB.on = false; }
+  var ranked = BLOB.list.slice().sort(function (p, q) { return q.peak - p.peak; }), maxp = ranked[0].peak;
+  var seen = ranked.filter(function (o) { return Math.hypot(C.angDiff(o.b, dir.b) * Math.cos(o.e * rad), o.e - dir.e) < 50; });
+  if (seen.length) {
     var c = BLOB.cv, w = Math.ceil(W / 3), h = Math.ceil(H / 3);
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     var g = c.getContext('2d', { willReadFrequently: true });
     g.globalCompositeOperation = 'source-over'; g.fillStyle = '#000'; g.fillRect(0, 0, w, h); g.globalCompositeOperation = 'lighten';
-    var R = W * (0.2 + 0.18 * Math.min(1, (t.peak / gate - 1) / 4));
     function spot(px, py, r, v) {
       px /= 3; py /= 3; r /= 3; var n = Math.round(255 * v), m = Math.round(n * 0.55), gr = g.createRadialGradient(px, py, 0, px, py, r);
       gr.addColorStop(0, 'rgb(' + n + ',' + n + ',' + n + ')'); gr.addColorStop(0.45, 'rgb(' + m + ',' + m + ',' + m + ')'); gr.addColorStop(1, '#000');
       g.fillStyle = gr; g.fillRect(px - r, py - r, 2 * r, 2 * r);
     }
-    t.pts.forEach(function (p) { var q = pos(p); spot(q.x, q.y, R * 0.65, 0.75 * p.v / t.peak); });
-    spot(at.x, at.y, R, 1);
+    seen.forEach(function (o) {
+      var R = W * (0.17 + 0.17 * Math.min(1, (o.peak / gate - 1) / 4)), k = 0.6 + 0.4 * o.peak / maxp, at = pos(o);
+      o.pts.forEach(function (p) { var q = pos(p); spot(q.x, q.y, R * 0.65, 0.75 * k * p.v / o.peak); });
+      spot(at.x, at.y, R, k);
+    });
     var im = g.getImageData(0, 0, w, h), d = im.data;
     for (var i = 0; i < d.length; i += 4) { var q = d[i]; d[i] = L[q * 4]; d[i + 1] = L[q * 4 + 1]; d[i + 2] = L[q * 4 + 2]; d[i + 3] = q < 22 ? 0 : Math.min(235, (q - 22) * 6); }
     g.globalCompositeOperation = 'source-over'; g.putImageData(im, 0, 0);
     x.drawImage(c, 0, 0, W, H);
-    /* pin with value, like a depth marker */
-    x.lineCap = 'round'; x.strokeStyle = '#111'; x.lineWidth = 12; x.beginPath(); x.moveTo(at.x, at.y); x.lineTo(at.x, at.y + 38); x.stroke();
-    x.fillStyle = '#ff1a1a'; x.strokeStyle = '#fff'; x.lineWidth = 2; x.beginPath(); x.arc(at.x, at.y, 7, 0, 7); x.fill(); x.stroke();
-    x.textAlign = 'center'; x.font = '800 15px system-ui,sans-serif'; x.lineWidth = 4; x.strokeStyle = '#000'; x.strokeText(t.peak.toFixed(0) + ' µT', at.x, at.y + 62); x.fillStyle = '#fff'; x.fillText(t.peak.toFixed(0) + ' µT', at.x, at.y + 62);
+    seen.forEach(function (o) {
+      x.direction = 'ltr'; var at = pos(o), mine = o === BLOB.act, txt = (ranked.indexOf(o) + 1) + ') ' + o.peak.toFixed(0) + ' µT';
+      x.lineCap = 'round'; x.strokeStyle = '#111'; x.lineWidth = 12; x.beginPath(); x.moveTo(at.x, at.y); x.lineTo(at.x, at.y + 38); x.stroke();
+      x.fillStyle = mine ? '#ff1a1a' : '#222'; x.strokeStyle = '#fff'; x.lineWidth = mine ? 3 : 2; x.beginPath(); x.arc(at.x, at.y, mine ? 9 : 6, 0, 7); x.fill(); x.stroke();
+      x.textAlign = 'center'; x.font = '800 15px system-ui,sans-serif'; x.lineWidth = 4; x.strokeStyle = '#000'; x.strokeText(txt, at.x, at.y + 62); x.fillStyle = '#fff'; x.fillText(txt, at.x, at.y + 62);
+    });
   }
+  /* list of locked targets, strongest first */
+  x.save(); x.direction = 'ltr'; x.textAlign = 'left'; x.font = '800 14px system-ui,sans-serif'; x.lineWidth = 4; x.strokeStyle = '#000';
+  ranked.forEach(function (o, i) {
+    var line = (o === BLOB.act ? '► ' : o.done ? '✓ ' : '• ') + (i + 1) + ') ' + o.peak.toFixed(0) + ' µT', ly = 100 + i * 20;
+    x.strokeText(line, 30, ly); x.fillStyle = o === BLOB.act ? '#39ff14' : '#fff'; x.fillText(line, 30, ly);
+  });
+  x.restore();
+  var t = BLOB.act, dx = C.angDiff(t.b, dir.b) * Math.cos(t.e * rad), dy = t.e - dir.e, dist = Math.hypot(dx, dy);
   /* guide arrow: stays until the cross is exactly on the target */
   var was = BLOB.on; BLOB.on = was ? dist < 7 : dist < 4;
   if (BLOB.on) {
-    if (!was && S.settings.vib && navigator.vibrate) navigator.vibrate(120);
+    if (!was) { BLOB.since = now; if (S.settings.vib && navigator.vibrate) navigator.vibrate(120); }
+    if (now - BLOB.since > 2500 && BLOB.list.length > 1 && !BLOB.cur) { t.done = true; BLOB.act = null; BLOB.on = false; }
     x.textAlign = 'center'; x.font = '900 22px system-ui,sans-serif'; x.lineWidth = 6; x.strokeStyle = '#000'; x.strokeText('✓ روی هدف', cx, cy - 46); x.fillStyle = '#39ff14'; x.fillText('✓ روی هدف', cx, cy - 46);
   } else {
     x.save(); x.translate(cx, cy); x.rotate(Math.atan2(dy, dx));
@@ -2837,6 +2866,7 @@ function init() {
   $('#mapMsg').onclick = function () { $('#p-map').classList.remove('nomap'); MAP.loading = false; ensureMap(); };
   $('#btnCamStart').onclick = camStart; $('#btnCamStop').onclick = function () { camStop(); };
   $('#btnCamBase').onclick = function () { if (RT.mag.ok) { RT.filt.base = RT.mag.total; RT.hist = []; blobReset(); } };
+  $('#btnCamOrder').onclick = function () { S.settings.order = S.settings.order === 'near' ? 'str' : 'near'; BLOB.act = null; BLOB.on = false; BLOB.list.forEach(function (o) { o.done = false; }); save(); blobText(); };
   $('#btnCamBlob').onclick = function () { S.settings.blob = S.settings.blob === false; blobReset(); save(); blobText(); };
   $('#btnCamSound').onclick = function () { S.settings.sound = S.settings.sound === 'off' ? 'detect' : 'off'; audioInit(); save(); updateSoundBtn(); updateCamSound(); };
   document.addEventListener('visibilitychange', function () { if (document.hidden && CAM.on) camStop(); });
